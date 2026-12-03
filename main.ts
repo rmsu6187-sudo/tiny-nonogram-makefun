@@ -915,7 +915,7 @@ for (const id of readdirSync(I).sort()) {
   };
   let solved = search(p, grid, rowDirty, colDirty, cache);
   if (solved === null && area > 1000) {
-    const conflictBudget = area <= 2500 ? 120000 : 8000;
+    const conflictBudget = area <= 2500 ? 200000 : 8000;
     const sat = solveWithSat(p, conflictBudget);
     if (sat !== null && gridSolves(p, sat)) solved = sat;
   }
