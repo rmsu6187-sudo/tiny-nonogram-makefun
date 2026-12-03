@@ -438,20 +438,487 @@ function parsePuzzle(text: string): Puzzle {
   return { w, h, rows, cols };
 }
 
+class SatSolver {
+  nVars = 0;
+  assigns: Int8Array = new Int8Array(0); // 0 undef, 1 true, -1 false
+  polarity: Int8Array = new Int8Array(0);
+  activity: Float64Array = new Float64Array(0);
+  level: Int32Array = new Int32Array(0);
+  reason: Int32Array = new Int32Array(0); // clause id or -1
+  seen: Uint8Array = new Uint8Array(0);
+  clauses: (Int32Array | null)[] = []; // problem + learnt, id = index
+  learntFlag: Uint8Array = new Uint8Array(0);
+  learntIds: number[] = [];
+  watches: number[][] = [];
+  trail: number[] = [];
+  trailLim: number[] = [];
+  qhead = 0;
+  varInc = 1;
+  heap: number[] = [];
+  inHeap: Uint8Array = new Uint8Array(0);
+  heapPos: Int32Array = new Int32Array(0);
+  conflicts = 0;
+  ok = true;
+
+  newVar(): number {
+    const v = this.nVars++;
+    const grow8 = (a: Int8Array): Int8Array => {
+      if (a.length >= this.nVars) return a;
+      const b = new Int8Array(Math.max(this.nVars, a.length * 2 + 16));
+      b.set(a);
+      return b;
+    };
+    const growU8 = (a: Uint8Array): Uint8Array => {
+      if (a.length >= this.nVars) return a;
+      const b = new Uint8Array(Math.max(this.nVars, a.length * 2 + 16));
+      b.set(a);
+      return b;
+    };
+    this.assigns = grow8(this.assigns);
+    this.polarity = grow8(this.polarity);
+    this.seen = growU8(this.seen);
+    this.inHeap = growU8(this.inHeap);
+    if (this.activity.length < this.nVars) {
+      const b = new Float64Array(Math.max(this.nVars, this.activity.length * 2 + 16));
+      b.set(this.activity);
+      this.activity = b;
+    }
+    if (this.level.length < this.nVars) {
+      const b = new Int32Array(Math.max(this.nVars, this.level.length * 2 + 16));
+      b.set(this.level);
+      this.level = b;
+    }
+    if (this.reason.length < this.nVars) {
+      const b = new Int32Array(Math.max(this.nVars, this.reason.length * 2 + 16)).fill(-1);
+      b.set(this.reason);
+      this.reason = b;
+    }
+    if (this.heapPos.length < this.nVars) {
+      const b = new Int32Array(Math.max(this.nVars, this.heapPos.length * 2 + 16)).fill(-1);
+      b.set(this.heapPos);
+      this.heapPos = b;
+    }
+    while (this.watches.length < 2 * this.nVars) this.watches.push([]);
+    this.heapPush(v);
+    return v;
+  }
+
+  static lit(v: number, neg: boolean): number { return (v << 1) | (neg ? 1 : 0); }
+
+  heapPush(v: number): void {
+    if (this.inHeap[v]) return;
+    this.inHeap[v] = 1;
+    this.heapPos[v] = this.heap.length;
+    this.heap.push(v);
+    this.heapUp(this.heap.length - 1);
+  }
+  heapUp(i: number): void {
+    const v = this.heap[i]!;
+    const act = this.activity;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (act[this.heap[parent]!]! >= act[v]!) break;
+      this.heap[i] = this.heap[parent]!;
+      this.heapPos[this.heap[i]!] = i;
+      i = parent;
+    }
+    this.heap[i] = v;
+    this.heapPos[v] = i;
+  }
+  heapDown(i: number): void {
+    const v = this.heap[i]!;
+    const act = this.activity;
+    const n = this.heap.length;
+    for (;;) {
+      const l = 2 * i + 1, r = l + 1;
+      let best = i;
+      if (l < n && act[this.heap[l]!]! > act[this.heap[best]!]!) best = l;
+      if (r < n && act[this.heap[r]!]! > act[this.heap[best]!]!) best = r;
+      if (best === i) break;
+      this.heap[i] = this.heap[best]!;
+      this.heapPos[this.heap[i]!] = i;
+      i = best;
+    }
+    this.heap[i] = v;
+    this.heapPos[v] = i;
+  }
+  heapRemove(v: number): void {
+    if (!this.inHeap[v]) return;
+    const i = this.heapPos[v]!;
+    const last = this.heap.pop()!;
+    this.inHeap[v] = 0;
+    this.heapPos[v] = -1;
+    if (i < this.heap.length) {
+      this.heap[i] = last;
+      this.heapPos[last] = i;
+      this.heapUp(i);
+      this.heapDown(this.heapPos[last]!);
+    }
+  }
+
+  decisionLevel(): number { return this.trailLim.length; }
+
+  enqueue(l: number, reasonClause: number): boolean {
+    const v = l >> 1;
+    const a = this.assigns[v]!;
+    if (a !== 0) {
+      const litTrue = (l & 1) === 0 ? a === 1 : a === -1;
+      return litTrue;
+    }
+    this.assigns[v] = (l & 1) === 0 ? 1 : -1;
+    this.polarity[v] = this.assigns[v]!;
+    this.level[v] = this.decisionLevel();
+    this.reason[v] = reasonClause;
+    this.trail.push(l);
+    return true;
+  }
+
+  newDecisionLevel(): void { this.trailLim.push(this.trail.length); }
+
+  cancelUntil(lvl: number): void {
+    if (this.decisionLevel() <= lvl) return;
+    const target = this.trailLim[lvl]!;
+    for (let i = this.trail.length - 1; i >= target; i--) {
+      const v = this.trail[i]! >> 1;
+      this.assigns[v] = 0;
+      this.reason[v] = -1;
+      this.heapPush(v);
+    }
+    this.trail.length = target;
+    this.trailLim.length = lvl;
+    if (this.qhead > target) this.qhead = target;
+  }
+
+  attachClause(id: number): void {
+    const c = this.clauses[id]!;
+    if (c.length === 1) return;
+    this.watches[c[0]!]!.push(id);
+    this.watches[c[1]!]!.push(id);
+  }
+
+  addClause(lits: number[]): boolean {
+    if (!this.ok) return false;
+    if (lits.length === 1) {
+      if (!this.enqueue(lits[0]!, -1)) this.ok = false;
+      return this.ok;
+    }
+    const id = this.clauses.length;
+    this.clauses.push(Int32Array.from(lits));
+    this.attachClause(id);
+    return true;
+  }
+
+  propagate(): number {
+    const assigns = this.assigns;
+    const watches = this.watches;
+    const clauses = this.clauses;
+    let confl = -1;
+    while (this.qhead < this.trail.length) {
+      const p = this.trail[this.qhead++]!;
+      const falseLit = p ^ 1;
+      const ws = watches[falseLit]!;
+      let i = 0, j = 0;
+      while (i < ws.length) {
+        const id = ws[i++]!;
+        const c = clauses[id];
+        if (c === null) continue; // tombstone: drop from watch list
+        if (c[0] === falseLit) { c[0] = c[1]!; c[1] = falseLit; }
+        const a0 = assigns[c[0]! >> 1]!;
+        if (a0 !== 0 && ((c[0]! & 1) === 0 ? a0 === 1 : a0 === -1)) { ws[j++] = id; continue; }
+        let found = false;
+        for (let k = 2; k < c.length; k++) {
+          const lk = c[k]!;
+          const ak = assigns[lk >> 1]!;
+          if (ak === 0 || ((lk & 1) === 0 ? ak === 1 : ak === -1)) {
+            c[k] = c[1]!;
+            c[1] = lk;
+            watches[lk]!.push(id);
+            found = true;
+            break;
+          }
+        }
+        if (found) continue;
+        ws[j++] = id;
+        if (a0 !== 0) {
+          // c[0] is false -> conflict
+          confl = id;
+          while (i < ws.length) ws[j++] = ws[i++]!;
+          ws.length = j;
+          return confl;
+        }
+        if (!this.enqueue(c[0]!, id)) {
+          confl = id;
+          while (i < ws.length) ws[j++] = ws[i++]!;
+          ws.length = j;
+          return confl;
+        }
+      }
+      ws.length = j;
+    }
+    return -1;
+  }
+
+  bumpVar(v: number): void {
+    this.activity[v] = this.activity[v]! + this.varInc;
+    if (this.activity[v]! > 1e100) {
+      for (let i = 0; i < this.nVars; i++) this.activity[i] = this.activity[i]! * 1e-100;
+      this.varInc *= 1e-100;
+    }
+    if (this.inHeap[v]) this.heapUp(this.heapPos[v]!);
+  }
+
+  analyze(conflId: number): { clause: Int32Array; btLevel: number } {
+    const learnt: number[] = [0];
+    let idx = this.trail.length - 1;
+    let pathC = 0;
+    let cId = conflId;
+    let bt = 0;
+    const dl = this.decisionLevel();
+    do {
+      const c = this.clauses[cId]!;
+      for (let j = cId === conflId ? 0 : 1; j < c.length; j++) {
+        const l = c[j]!;
+        const v = l >> 1;
+        if (!this.seen[v] && this.level[v]! > 0) {
+          this.bumpVar(v);
+          this.seen[v] = 1;
+          if (this.level[v]! >= dl) pathC++;
+          else {
+            learnt.push(l);
+            if (this.level[v]! > bt) bt = this.level[v]!;
+          }
+        }
+      }
+      while (!this.seen[this.trail[idx]! >> 1]) idx--;
+      const p = this.trail[idx--]!;
+      this.seen[p >> 1] = 0;
+      pathC--;
+      if (pathC > 0) cId = this.reason[p >> 1]!;
+      else learnt[0] = p ^ 1;
+    } while (pathC > 0);
+    for (let i = 1; i < learnt.length; i++) this.seen[learnt[i]! >> 1] = 0;
+    return { clause: Int32Array.from(learnt), btLevel: bt };
+  }
+
+  pickBranchLit(): number {
+    while (this.heap.length > 0) {
+      const v = this.heap[0]!;
+      this.heapRemove(v);
+      if (this.assigns[v] === 0) return SatSolver.lit(v, this.polarity[v] === -1);
+    }
+    return -1;
+  }
+
+  luby(x: number): number {
+    let k = 1;
+    while ((1 << k) - 1 < x) k++;
+    if (x === (1 << k) - 1) return 1 << (k - 1);
+    return this.luby(x - (1 << (k - 1)) + 1);
+  }
+
+  reduceDB(): void {
+    // only called at decision level 0
+    const reasonIds = new Set<number>();
+    for (const l of this.trail) {
+      const r = this.reason[l >> 1]!;
+      if (r >= 0 && this.learntFlag[r]) reasonIds.add(r);
+    }
+    const target = Math.floor(this.learntIds.length / 2);
+    const keep: number[] = [];
+    let removed = 0;
+    for (const id of this.learntIds) {
+      const c = this.clauses[id]!;
+      if (removed < target && c.length > 2 && !reasonIds.has(id)) {
+        this.clauses[id] = null; // tombstone; watch entries dropped lazily
+        removed++;
+      } else keep.push(id);
+    }
+    this.learntIds = keep;
+  }
+
+  search(conflictBudget: number): number {
+    // returns 1 SAT, 0 UNSAT, -1 budget exhausted
+    if (!this.ok) return 0;
+    if (this.propagate() !== -1) { this.ok = false; return 0; }
+    let restarts = 0;
+    let conflictsInRun = 0;
+    let learntLimit = 3000;
+    for (;;) {
+      const confl = this.propagate();
+      if (confl !== -1) {
+        this.conflicts++;
+        conflictsInRun++;
+        if (this.conflicts > conflictBudget) return -1;
+        if (this.decisionLevel() === 0) { this.ok = false; return 0; }
+        const { clause, btLevel } = this.analyze(confl);
+        this.cancelUntil(btLevel);
+        if (clause.length === 1) {
+          if (!this.enqueue(clause[0]!, -1)) { this.ok = false; return 0; }
+        } else {
+          const id = this.clauses.length;
+          this.clauses.push(clause);
+          if (this.learntFlag.length <= id) {
+            const b = new Uint8Array(Math.max(id + 1, this.learntFlag.length * 2 + 16));
+            b.set(this.learntFlag);
+            this.learntFlag = b;
+          }
+          this.learntFlag[id] = 1;
+          this.learntIds.push(id);
+          this.attachClause(id);
+          this.enqueue(clause[0]!, id);
+        }
+        this.varInc *= 1 / 0.95;
+        if (conflictsInRun >= 100 * this.luby(restarts + 1)) {
+          restarts++;
+          conflictsInRun = 0;
+          this.cancelUntil(0);
+          if (this.propagate() !== -1) { this.ok = false; return 0; }
+          if (this.learntIds.length > learntLimit) {
+            this.reduceDB();
+            learntLimit = Math.floor(learntLimit * 1.15) + 500;
+          }
+        }
+      } else {
+        if (this.trail.length === this.nVars) return 1;
+        const lit = this.pickBranchLit();
+        if (lit < 0) return 1;
+        this.newDecisionLevel();
+        this.enqueue(lit, -1);
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SAT phase for instances the exact search cannot finish. Each line is
+// encoded with one Boolean variable per feasible block start: exactly-one
+// start per block, separation clauses between consecutive blocks, and
+// coverage channeling between start variables and cell variables. The
+// encoding is solved by the CDCL solver above (watched literals, VSIDS,
+// 1-UIP learning). Budgets are counted in conflicts, never in time, so
+// runs are byte-identical.
+// ---------------------------------------------------------------------------
+
+const SL = SatSolver.lit;
+
+function encodeLine(s: SatSolver, cells: number[], blocks: number[]): void {
+  const n = cells.length;
+  const k = blocks.length;
+  if (k === 0) {
+    for (const c of cells) s.addClause([SL(c, true)]);
+    return;
+  }
+  const pref: number[] = [0];
+  for (let j = 0; j < k; j++) pref.push(pref[j]! + blocks[j]! + 1);
+  const slack = n - (pref[k]! - 1);
+  const starts: number[][] = [];
+  for (let j = 0; j < k; j++) {
+    const e = pref[j]!;
+    const sj: number[] = [];
+    for (let i = e; i <= e + slack; i++) sj.push(s.newVar());
+    starts.push(sj);
+    s.addClause(sj.map((v) => SL(v, false)));
+    for (let a = 0; a < sj.length; a++)
+      for (let b = a + 1; b < sj.length; b++)
+        s.addClause([SL(sj[a]!, true), SL(sj[b]!, true)]);
+  }
+  for (let j = 0; j < k - 1; j++) {
+    const e = pref[j]!;
+    for (let a = 0; a < starts[j]!.length; a++) {
+      const i = e + a;
+      for (let b = 0; b < starts[j + 1]!.length; b++) {
+        const i2 = pref[j + 1]! + b;
+        if (i2 < i + blocks[j]! + 1)
+          s.addClause([SL(starts[j]![a]!, true), SL(starts[j + 1]![b]!, true)]);
+      }
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    const covering: number[] = [];
+    for (let j = 0; j < k; j++) {
+      const e = pref[j]!;
+      for (let a = 0; a < starts[j]!.length; a++) {
+        const st = e + a;
+        if (st <= i && i < st + blocks[j]!) covering.push(starts[j]![a]!);
+      }
+    }
+    if (covering.length === 0) {
+      s.addClause([SL(cells[i]!, true)]);
+    } else {
+      s.addClause([SL(cells[i]!, true), ...covering.map((v) => SL(v, false))]);
+      for (const v of covering) s.addClause([SL(v, true), SL(cells[i]!, false)]);
+    }
+  }
+}
+
+function solveWithSat(p: Puzzle, conflictBudget: number): Int8Array | null {
+  const { w, h } = p;
+  const s = new SatSolver();
+  const cellVar: number[] = [];
+  for (let i = 0; i < w * h; i++) cellVar.push(s.newVar());
+  for (let r = 0; r < h; r++) encodeLine(s, cellVar.slice(r * w, (r + 1) * w), p.rows[r]!);
+  for (let c = 0; c < w; c++) {
+    const col: number[] = [];
+    for (let r = 0; r < h; r++) col.push(cellVar[r * w + c]!);
+    encodeLine(s, col, p.cols[c]!);
+  }
+  if (s.search(conflictBudget) !== 1) return null;
+  const grid = new Int8Array(w * h);
+  for (let i = 0; i < w * h; i++) grid[i] = s.assigns[cellVar[i]!] === 1 ? FILLED : EMPTY;
+  return grid;
+}
+
+// A complete grid solves the puzzle when every row's and column's run
+// lengths equal its clue.
+function gridSolves(p: Puzzle, g: Int8Array): boolean {
+  const { w, h } = p;
+  const runs: number[] = [];
+  for (let r = 0; r < h; r++) {
+    runs.length = 0;
+    let run = 0;
+    for (let c = 0; c < w; c++) {
+      if (g[r * w + c] === FILLED) run++;
+      else if (run > 0) { runs.push(run); run = 0; }
+    }
+    if (run > 0) runs.push(run);
+    const clue = p.rows[r]!;
+    if (runs.length !== clue.length) return false;
+    for (let i = 0; i < clue.length; i++) if (runs[i] !== clue[i]) return false;
+  }
+  for (let c = 0; c < w; c++) {
+    runs.length = 0;
+    let run = 0;
+    for (let r = 0; r < h; r++) {
+      if (g[r * w + c] === FILLED) run++;
+      else if (run > 0) { runs.push(run); run = 0; }
+    }
+    if (run > 0) runs.push(run);
+    const clue = p.cols[c]!;
+    if (runs.length !== clue.length) return false;
+    for (let i = 0; i < clue.length; i++) if (runs[i] !== clue[i]) return false;
+  }
+  return true;
+}
+
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
   const p = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
   const grid = new Int8Array(p.w * p.h).fill(UNKNOWN);
   const area = p.w * p.h;
-  nodeBudget = area <= 1000 ? 20000 : area <= 2500 ? 3000 : 500;
+  nodeBudget = area <= 1000 ? 20000 : area <= 2500 ? 1500 : 100;
   const rowDirty = new Uint8Array(p.h).fill(1);
   const colDirty = new Uint8Array(p.w).fill(1);
   const cache: CountCache = {
     rows: new Array(p.h).fill(null),
     cols: new Array(p.w).fill(null),
   };
-  const solved = search(p, grid, rowDirty, colDirty, cache);
+  let solved = search(p, grid, rowDirty, colDirty, cache);
+  if (solved === null && area > 1000) {
+    const conflictBudget = area <= 2500 ? 120000 : 8000;
+    const sat = solveWithSat(p, conflictBudget);
+    if (sat !== null && gridSolves(p, sat)) solved = sat;
+  }
   const finalGrid = solved ?? grid;
   const lines: string[] = [];
   for (let r = 0; r < p.h; r++) {
